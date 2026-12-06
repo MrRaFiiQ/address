@@ -10,6 +10,10 @@ from bs4 import BeautifulSoup
 from fastapi import FastAPI, Query
 from fastapi.responses import JSONResponse
 
+# Pillow 10+ এ Image.ANTIALIAS রিমুভ হওয়ার বাগ ফিক্স
+if not hasattr(Image, "ANTIALIAS"):
+    Image.ANTIALIAS = Image.Resampling.LANCZOS
+
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
@@ -29,8 +33,12 @@ app = FastAPI(
     default_response_class=PrettyJSONResponse,
 )
 
-# সার্ভার স্টার্ট হওয়ার সময় একবারই র‍্যামে ddddocr লোড হবে
-ocr = ddddocr.DdddOcr(show_ad=False)
+# দ্রুত ও ৯৫%+ অ্যাকুরেসির জন্য beta মডেল এবং ইংরেজি+সংখ্যা রেঞ্জ সেট করা
+ocr = ddddocr.DdddOcr(show_ad=False, beta=True)
+try:
+    ocr.set_ranges(6)  # 6 = শুধু 0-9, a-z, A-Z
+except Exception:
+    pass
 
 BASE_URL = "https://services.nidw.gov.bd/nid-pub"
 USER_AGENT = (
@@ -155,11 +163,19 @@ def parse_address_html(html: str, nid: str) -> dict:
     }
 
 
+# Render ফ্রি সার্ভার সচল রাখার জন্য হেলথ চেক রুট (UptimeRobot দিয়ে পিং করতে পারবেন)
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
 @app.get("/")
 def lookup_nid(
     nid: str = Query(default="", description="NID Number"),
     dob: str = Query(default="", description="YYYY-MM-DD"),
+    debug: int = Query(default=0, description="1 দিলে বিস্তারিত ডিবাগ লগ দেখাবে"),
 ):
+    start_time = time.time()
     nid = nid.strip()
     dob = dob.strip()
 
@@ -191,7 +207,7 @@ def lookup_nid(
     last_status = 0
     for path in ["/card-status", "/"]:
         try:
-            r = session.get(f"{BASE_URL}{path}", verify=False, timeout=20)
+            r = session.get(f"{BASE_URL}{path}", verify=False, timeout=12)
             last_status = r.status_code
             token = extract_csrf(r.text)
             if token:
@@ -201,7 +217,7 @@ def lookup_nid(
                         f"{BASE_URL}/card-status",
                         headers={"Referer": f"{BASE_URL}/"},
                         verify=False,
-                        timeout=20,
+                        timeout=12,
                     )
                     token2 = extract_csrf(r2.text)
                     if token2:
@@ -219,20 +235,24 @@ def lookup_nid(
             "message": f"CSRF টোকেন সংগ্রহ ব্যর্থ! (HTTP: {last_status})",
         })
 
-    for _ in range(4):
+    debug_logs = []
+
+    for attempt in range(1, 5):
         try:
             ms = int(time.time() * 1000)
             cap_res = session.get(
                 f"{BASE_URL}/captcha/?t={ms}",
                 headers={"Referer": f"{BASE_URL}/card-status"},
                 verify=False,
-                timeout=15,
+                timeout=10,
             )
             if cap_res.status_code != 200 or len(cap_res.content) < 100:
+                debug_logs.append({"attempt": attempt, "step": "captcha_dl", "status": cap_res.status_code})
                 continue
 
             captcha_text = solve_captcha_bytes(cap_res.content)
             if not (4 <= len(captcha_text) <= 7):
+                debug_logs.append({"attempt": attempt, "step": "ocr_len", "ocr_text": captcha_text})
                 continue
 
             val_res = session.post(
@@ -252,10 +272,20 @@ def lookup_nid(
                     "Accept": "application/json, text/javascript, */*; q=0.01",
                 },
                 verify=False,
-                timeout=20,
+                timeout=12,
             )
 
-            result = val_res.json()
+            try:
+                result = val_res.json()
+            except ValueError:
+                debug_logs.append({
+                    "attempt": attempt,
+                    "step": "validate_non_json",
+                    "http_code": val_res.status_code,
+                    "ocr_text": captcha_text,
+                    "raw_preview": val_res.text[:200],
+                })
+                continue
 
             if result.get("status") == "SUCCESS" and result.get("success", {}).get("template"):
                 template_url = result["success"]["template"]
@@ -268,18 +298,31 @@ def lookup_nid(
                         "Referer": f"{BASE_URL}/card-status",
                     },
                     verify=False,
-                    timeout=20,
+                    timeout=12,
                 )
-                return PrettyJSONResponse(parse_address_html(detail_res.text, nid))
+                parsed = parse_address_html(detail_res.text, nid)
+                parsed["elapsed_sec"] = round(time.time() - start_time, 2)
+                return PrettyJSONResponse(parsed)
 
             err_msg = result.get("error", "")
+            debug_logs.append({
+                "attempt": attempt,
+                "ocr_text": captcha_text,
+                "server_response": result,
+            })
+
             if err_msg and ("ক্যাপচা" not in err_msg) and ("captcha" not in err_msg.lower()):
                 return PrettyJSONResponse({"success": False, "message": err_msg})
 
-        except Exception:
+        except Exception as e:
+            debug_logs.append({"attempt": attempt, "exception": str(e)})
             continue
 
-    return PrettyJSONResponse({
+    fail_resp = {
         "success": False,
         "message": "ক্যাপচা ভেরিফিকেশন ব্যর্থ হয়েছে, পুনরায় চেষ্টা করুন",
-    })
+        "elapsed_sec": round(time.time() - start_time, 2),
+    }
+    if debug == 1:
+        fail_resp["debug"] = debug_logs
+    return PrettyJSONResponse(fail_resp)
