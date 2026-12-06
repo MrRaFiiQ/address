@@ -1,4 +1,5 @@
 import re
+import json
 import time
 import io
 import urllib3
@@ -11,9 +12,24 @@ from fastapi.responses import JSONResponse
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-app = FastAPI(title="NID Address Lookup API")
 
-# সার্ভার স্টার্ট হওয়ার সময় একবারই র‍্যামে ddddocr লোড হবে (অত্যন্ত দ্রুত রেসপন্স)
+class PrettyJSONResponse(JSONResponse):
+    def render(self, content) -> bytes:
+        return json.dumps(
+            content,
+            ensure_ascii=False,
+            allow_nan=False,
+            indent=4,
+            separators=(", ", ": "),
+        ).encode("utf-8")
+
+
+app = FastAPI(
+    title="NID Address Lookup API",
+    default_response_class=PrettyJSONResponse,
+)
+
+# সার্ভার স্টার্ট হওয়ার সময় একবারই র‍্যামে ddddocr লোড হবে
 ocr = ddddocr.DdddOcr(show_ad=False)
 
 BASE_URL = "https://services.nidw.gov.bd/nid-pub"
@@ -54,7 +70,6 @@ def extract_csrf(html: str) -> str:
 
 
 def solve_captcha_bytes(image_bytes: bytes) -> str:
-    # ট্রান্সপারেন্ট ব্যাকগ্রাউন্ড সাদা করে ddddocr-এ পাস করা
     img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
     bg = Image.new("RGBA", img.size, (255, 255, 255, 255))
     combined = Image.alpha_composite(bg, img).convert("RGB")
@@ -149,7 +164,7 @@ def lookup_nid(
     dob = dob.strip()
 
     if not nid or not dob:
-        return JSONResponse({
+        return PrettyJSONResponse({
             "success": False,
             "message": "NID এবং DOB (YYYY-MM-DD) দেওয়া আবশ্যক",
             "usage": "/?nid=1234567890&dob=1995-05-20",
@@ -157,7 +172,7 @@ def lookup_nid(
 
     parts = dob.split("-")
     if len(parts) != 3:
-        return JSONResponse({
+        return PrettyJSONResponse({
             "success": False,
             "message": "জন্মতারিখের ফরম্যাট সঠিক নয়। সঠিক ফরম্যাট: YYYY-MM-DD",
         })
@@ -172,7 +187,6 @@ def lookup_nid(
         "Connection": "keep-alive",
     })
 
-    # ধাপ ১: HTTP 500 এড়াতে প্রথমে /nid-pub/ ভিজিট করে বৈধ সেশন তৈরি করা
     csrf_token = ""
     last_status = 0
     for path in ["/card-status", "/"]:
@@ -182,7 +196,6 @@ def lookup_nid(
             token = extract_csrf(r.text)
             if token:
                 csrf_token = token
-                # যদি '/' থেকে টোকেন নেওয়া হয়, তবে card-status একবার হিট করে রেফারার সেশন সিঙ্ক করা
                 if path == "/":
                     r2 = session.get(
                         f"{BASE_URL}/card-status",
@@ -195,18 +208,17 @@ def lookup_nid(
                         csrf_token = token2
                 break
         except requests.RequestException as e:
-            return JSONResponse({
+            return PrettyJSONResponse({
                 "success": False,
                 "message": f"NID সার্ভারের সাথে সংযোগ ব্যর্থ: {str(e)}",
             })
 
     if not csrf_token:
-        return JSONResponse({
+        return PrettyJSONResponse({
             "success": False,
             "message": f"CSRF টোকেন সংগ্রহ ব্যর্থ! (HTTP: {last_status})",
         })
 
-    # ধাপ ২: ক্যাপচা ডাউনলোড ও ddddocr দিয়ে ভেরিফাই (সর্বোচ্চ ৪ বার চেষ্টা)
     for _ in range(4):
         try:
             ms = int(time.time() * 1000)
@@ -258,16 +270,16 @@ def lookup_nid(
                     verify=False,
                     timeout=20,
                 )
-                return JSONResponse(parse_address_html(detail_res.text, nid))
+                return PrettyJSONResponse(parse_address_html(detail_res.text, nid))
 
             err_msg = result.get("error", "")
             if err_msg and ("ক্যাপচা" not in err_msg) and ("captcha" not in err_msg.lower()):
-                return JSONResponse({"success": False, "message": err_msg})
+                return PrettyJSONResponse({"success": False, "message": err_msg})
 
         except Exception:
             continue
 
-    return JSONResponse({
+    return PrettyJSONResponse({
         "success": False,
         "message": "ক্যাপচা ভেরিফিকেশন ব্যর্থ হয়েছে, পুনরায় চেষ্টা করুন",
     })
