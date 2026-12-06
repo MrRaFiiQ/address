@@ -2,8 +2,11 @@ import re
 import json
 import time
 import io
+import queue
+import threading
 import urllib3
 import requests
+from requests.adapters import HTTPAdapter
 import ddddocr
 from PIL import Image
 from bs4 import BeautifulSoup
@@ -33,10 +36,10 @@ app = FastAPI(
     default_response_class=PrettyJSONResponse,
 )
 
-# দ্রুত ও ৯৫%+ অ্যাকুরেসির জন্য beta মডেল এবং ইংরেজি+সংখ্যা রেঞ্জ সেট করা
+# র‍্যামে একবারই ddddocr লোড হবে
 ocr = ddddocr.DdddOcr(show_ad=False, beta=True)
 try:
-    ocr.set_ranges(6)  # 6 = শুধু 0-9, a-z, A-Z
+    ocr.set_ranges(6)  # শুধু 0-9, a-z, A-Z
 except Exception:
     pass
 
@@ -46,6 +49,15 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/131.0.0.0 Safari/537.36"
 )
+
+# সেশন পুল ও রেজাল্ট ক্যাশ কনফিগারেশন
+SESSION_TTL = 600        # সেশন ও CSRF ১০ মিনিট ক্যাশে থাকবে
+RESULT_CACHE_TTL = 1800  # একই NID রেজাল্ট ৩০ মিনিট ক্যাশে থাকবে
+MAX_POOL_SIZE = 3        # একসাথে সর্বোচ্চ ৩টি প্রি-ওয়ার্মড সেশন
+
+session_pool: queue.Queue = queue.Queue(maxsize=MAX_POOL_SIZE)
+result_cache: dict = {}
+cache_lock = threading.Lock()
 
 DISTRICT_TO_DIVISION = {
     "ঢাকা": "ঢাকা", "গাজীপুর": "ঢাকা", "নারায়ণগঞ্জ": "ঢাকা", "মানিকগঞ্জ": "ঢাকা",
@@ -75,6 +87,84 @@ def extract_csrf(html: str) -> str:
     if not match:
         match = re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']_csrf["\']', html, re.I)
     return match.group(1).strip() if match else ""
+
+
+def create_fresh_session():
+    """নতুন HTTP Keep-Alive সেশন তৈরি ও CSRF টোকেন সংগ্রহ"""
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=5, pool_maxsize=5)
+    session.mount("https://", adapter)
+    session.headers.update({
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+        "Accept-Language": "bn-BD,bn;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Connection": "keep-alive",
+    })
+
+    csrf_token = ""
+    last_status = 0
+
+    for path in ["/card-status", "/"]:
+        r = session.get(f"{BASE_URL}{path}", verify=False, timeout=10)
+        last_status = r.status_code
+        token = extract_csrf(r.text)
+        if token:
+            csrf_token = token
+            if path == "/":
+                r2 = session.get(
+                    f"{BASE_URL}/card-status",
+                    headers={"Referer": f"{BASE_URL}/"},
+                    verify=False,
+                    timeout=10,
+                )
+                token2 = extract_csrf(r2.text)
+                if token2:
+                    csrf_token = token2
+            break
+
+    return session, csrf_token, last_status
+
+
+def acquire_session():
+    """পুল থেকে একটি ভ্যালিড সেশন নেওয়া, না থাকলে নতুন তৈরি করা"""
+    now = time.time()
+    while not session_pool.empty():
+        try:
+            sess, token, created_at = session_pool.get_nowait()
+            if (now - created_at) < SESSION_TTL and token:
+                return sess, token, 200, True  # True = ক্যাশড সেশন
+            sess.close()
+        except queue.Empty:
+            break
+
+    sess, token, status = create_fresh_session()
+    return sess, token, status, False
+
+
+def release_session(sess, token, created_at):
+    """কাজ শেষে সেশনটি আবার পুলে ফেরত রাখা"""
+    if token and (time.time() - created_at) < SESSION_TTL:
+        try:
+            session_pool.put_nowait((sess, token, created_at))
+            return
+        except queue.Full:
+            pass
+    sess.close()
+
+
+def prewarm_worker():
+    """সার্ভার স্টার্ট হলে ব্যাকগ্রাউন্ডে ১টি সেশন রেডি করে রাখা"""
+    try:
+        sess, token, _ = create_fresh_session()
+        if token:
+            release_session(sess, token, time.time())
+    except Exception:
+        pass
+
+
+@app.on_event("startup")
+def startup_event():
+    threading.Thread(target=prewarm_worker, daemon=True).start()
 
 
 def solve_captcha_bytes(image_bytes: bytes) -> str:
@@ -163,10 +253,12 @@ def parse_address_html(html: str, nid: str) -> dict:
     }
 
 
-# Render ফ্রি সার্ভার সচল রাখার জন্য হেলথ চেক রুট (UptimeRobot দিয়ে পিং করতে পারবেন)
 @app.get("/health")
 def health():
-    return {"status": "ok"}
+    # হেলথ পিংয়ের সময় পুল খালি থাকলে ব্যাকগ্রাউন্ডে ১টি সেশন প্রি-ওয়ার্ম করে রাখবে
+    if session_pool.empty():
+        threading.Thread(target=prewarm_worker, daemon=True).start()
+    return {"status": "ok", "warm_sessions": session_pool.qsize()}
 
 
 @app.get("/")
@@ -194,129 +286,147 @@ def lookup_nid(
         })
 
     year, month, day = parts[0], f"{int(parts[1]):02d}", f"{int(parts[2]):02d}"
+    cache_key = f"{nid}_{year}-{month}-{day}"
 
-    session = requests.Session()
-    session.headers.update({
-        "User-Agent": USER_AGENT,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-        "Accept-Language": "bn-BD,bn;q=0.9,en-US;q=0.8,en;q=0.7",
-        "Connection": "keep-alive",
-    })
+    # ১. রেজাল্ট ক্যাশ চেক (থাকলে ০.০১ সেকেন্ডে রেসপন্স)
+    with cache_lock:
+        cached = result_cache.get(cache_key)
+        if cached and (time.time() - cached["ts"]) < RESULT_CACHE_TTL:
+            resp = dict(cached["payload"])
+            resp["cached"] = True
+            resp["elapsed_sec"] = round(time.time() - start_time, 3)
+            return PrettyJSONResponse(resp)
 
-    csrf_token = ""
-    last_status = 0
-    for path in ["/card-status", "/"]:
-        try:
-            r = session.get(f"{BASE_URL}{path}", verify=False, timeout=12)
-            last_status = r.status_code
-            token = extract_csrf(r.text)
-            if token:
-                csrf_token = token
-                if path == "/":
-                    r2 = session.get(
-                        f"{BASE_URL}/card-status",
-                        headers={"Referer": f"{BASE_URL}/"},
-                        verify=False,
-                        timeout=12,
-                    )
-                    token2 = extract_csrf(r2.text)
-                    if token2:
-                        csrf_token = token2
-                break
-        except requests.RequestException as e:
-            return PrettyJSONResponse({
-                "success": False,
-                "message": f"NID সার্ভারের সাথে সংযোগ ব্যর্থ: {str(e)}",
-            })
+    # ২. পুল থেকে সেশন ও CSRF সংগ্রহ
+    try:
+        session, csrf_token, last_status, from_pool = acquire_session()
+        session_created_at = time.time()
+    except requests.RequestException as e:
+        return PrettyJSONResponse({
+            "success": False,
+            "message": f"NID সার্ভারের সাথে সংযোগ ব্যর্থ: {str(e)}",
+        })
 
     if not csrf_token:
+        session.close()
         return PrettyJSONResponse({
             "success": False,
             "message": f"CSRF টোকেন সংগ্রহ ব্যর্থ! (HTTP: {last_status})",
         })
 
     debug_logs = []
+    session_valid = True
 
-    for attempt in range(1, 5):
-        try:
-            ms = int(time.time() * 1000)
-            cap_res = session.get(
-                f"{BASE_URL}/captcha/?t={ms}",
-                headers={"Referer": f"{BASE_URL}/card-status"},
-                verify=False,
-                timeout=10,
-            )
-            if cap_res.status_code != 200 or len(cap_res.content) < 100:
-                debug_logs.append({"attempt": attempt, "step": "captcha_dl", "status": cap_res.status_code})
-                continue
-
-            captcha_text = solve_captcha_bytes(cap_res.content)
-            if not (4 <= len(captcha_text) <= 7):
-                debug_logs.append({"attempt": attempt, "step": "ocr_len", "ocr_text": captcha_text})
-                continue
-
-            val_res = session.post(
-                f"{BASE_URL}/card-status/validate",
-                data={
-                    "nid": nid,
-                    "day": day,
-                    "month": month,
-                    "year": year,
-                    "captcha": captcha_text,
-                },
-                headers={
-                    "X-CSRF-TOKEN": csrf_token,
-                    "X-Requested-With": "XMLHttpRequest",
-                    "Origin": "https://services.nidw.gov.bd",
-                    "Referer": f"{BASE_URL}/card-status",
-                    "Accept": "application/json, text/javascript, */*; q=0.01",
-                },
-                verify=False,
-                timeout=12,
-            )
-
+    try:
+        for attempt in range(1, 5):
             try:
-                result = val_res.json()
-            except ValueError:
-                debug_logs.append({
-                    "attempt": attempt,
-                    "step": "validate_non_json",
-                    "http_code": val_res.status_code,
-                    "ocr_text": captcha_text,
-                    "raw_preview": val_res.text[:200],
-                })
-                continue
+                ms = int(time.time() * 1000)
+                cap_res = session.get(
+                    f"{BASE_URL}/captcha/?t={ms}",
+                    headers={"Referer": f"{BASE_URL}/card-status"},
+                    verify=False,
+                    timeout=8,
+                )
+                if cap_res.status_code != 200 or len(cap_res.content) < 100:
+                    debug_logs.append({"attempt": attempt, "step": "captcha_dl", "status": cap_res.status_code})
+                    continue
 
-            if result.get("status") == "SUCCESS" and result.get("success", {}).get("template"):
-                template_url = result["success"]["template"]
-                sep = "&" if "?" in template_url else "?"
-                detail_res = session.get(
-                    f"{BASE_URL}{template_url}{sep}t={int(time.time() * 1000)}",
+                captcha_text = solve_captcha_bytes(cap_res.content)
+                if not (4 <= len(captcha_text) <= 7):
+                    debug_logs.append({"attempt": attempt, "step": "ocr_len", "ocr_text": captcha_text})
+                    continue
+
+                val_res = session.post(
+                    f"{BASE_URL}/card-status/validate",
+                    data={
+                        "nid": nid,
+                        "day": day,
+                        "month": month,
+                        "year": year,
+                        "captcha": captcha_text,
+                    },
                     headers={
                         "X-CSRF-TOKEN": csrf_token,
                         "X-Requested-With": "XMLHttpRequest",
+                        "Origin": "https://services.nidw.gov.bd",
                         "Referer": f"{BASE_URL}/card-status",
+                        "Accept": "application/json, text/javascript, */*; q=0.01",
                     },
                     verify=False,
-                    timeout=12,
+                    timeout=10,
                 )
-                parsed = parse_address_html(detail_res.text, nid)
-                parsed["elapsed_sec"] = round(time.time() - start_time, 2)
-                return PrettyJSONResponse(parsed)
 
-            err_msg = result.get("error", "")
-            debug_logs.append({
-                "attempt": attempt,
-                "ocr_text": captcha_text,
-                "server_response": result,
-            })
+                # ক্যাশড সেশন এক্সপায়ার হলে (403/500) সাথে সাথে রিফ্রেশ করে রিট্রাই
+                if val_res.status_code in (403, 500) and from_pool:
+                    session.close()
+                    session, csrf_token, _, = create_fresh_session()
+                    session_created_at = time.time()
+                    from_pool = False
+                    if not csrf_token:
+                        session_valid = False
+                        break
+                    continue
 
-            if err_msg and ("ক্যাপচা" not in err_msg) and ("captcha" not in err_msg.lower()):
-                return PrettyJSONResponse({"success": False, "message": err_msg})
+                try:
+                    result = val_res.json()
+                except ValueError:
+                    debug_logs.append({
+                        "attempt": attempt,
+                        "step": "validate_non_json",
+                        "http_code": val_res.status_code,
+                        "ocr_text": captcha_text,
+                    })
+                    continue
 
-        except Exception as e:
-            debug_logs.append({"attempt": attempt, "exception": str(e)})
-            continue
+                if result.get("status") == "SUCCESS" and result.get("success", {}).get("template"):
+                    template_url = result["success"]["template"]
+                    sep = "&" if "?" in template_url else "?"
+                    detail_res = session.get(
+                        f"{BASE_URL}{template_url}{sep}t={int(time.time() * 1000)}",
+                        headers={
+                            "X-CSRF-TOKEN": csrf_token,
+                            "X-Requested-With": "XMLHttpRequest",
+                            "Referer": f"{BASE_URL}/card-status",
+                        },
+                        verify=False,
+                        timeout=10,
+                    )
+                    parsed = parse_address_html(detail_res.text, nid)
+                    if parsed.get("success"):
+                        with cache_lock:
+                            # মেমোরি সেফ রাখতে সর্বোচ্চ ৫০০টি রেজাল্ট ক্যাশে রাখা
+                            if len(result_cache) > 500:
+                                result_cache.clear()
+                            result_cache[cache_key] = {"ts": time.time(), "payload": parsed}
+
+                    out = dict(parsed)
+                    out["cached"] = False
+                    out["session_reused"] = from_pool
+                    out["elapsed_sec"] = round(time.time() - start_time, 2)
+                    return PrettyJSONResponse(out)
+
+                err_msg = result.get("error", "")
+                debug_logs.append({
+                    "attempt": attempt,
+                    "ocr_text": captcha_text,
+                    "server_response": result,
+                })
+
+                if err_msg and ("ক্যাপচা" not in err_msg) and ("captcha" not in err_msg.lower()):
+                    return PrettyJSONResponse({
+                        "success": False,
+                        "message": err_msg,
+                        "elapsed_sec": round(time.time() - start_time, 2),
+                    })
+
+            except Exception as e:
+                debug_logs.append({"attempt": attempt, "exception": str(e)})
+                continue
+    finally:
+        if session_valid:
+            release_session(session, csrf_token, session_created_at)
+        else:
+            session.close()
 
     fail_resp = {
         "success": False,
